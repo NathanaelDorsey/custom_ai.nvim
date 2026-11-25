@@ -1,0 +1,63 @@
+#!/usr/bin/env expect
+# pair-tui-automate.exp — Automate nvpair-tui model load/eject via TUI
+# Run on your bazzite machine: expect pair-tui-automate.exp <load|eject> <model-index> [model-name]
+
+set timeout 30
+
+if {$argc < 2} {
+    puts "Usage: expect $argv0 <load|eject> <model-index> [model-name]"
+    puts "  model-index: 0-based index in the Models list (0 = first model)"
+    puts "  model-name: optional, for verification"
+    exit 1
+}
+
+set action [lindex $argv 0]
+set model_idx [lindex $argv 1]
+set model_name [lindex $argv 2]
+
+# Start nvpair-tui with custom broker path
+spawn nvpair-tui --broker-path ~/.local/bin/nvpair-ui-broker
+
+# Wait for service ready
+expect {
+    "service ready" { }
+    timeout { puts "ERROR: Service didn't become ready"; exit 1 }
+}
+
+# Tab 1 (Nodes) should be active
+# Select local machine (bazzite) - usually first row
+send "\r"
+expect "Engines"
+
+# Switch to Models pane (l key)
+send "l"
+expect "Models"
+
+# Navigate to model index
+for {set i 0} {$i < $model_idx} {incr i} {
+    send "j"
+    after 100
+}
+
+if {$action eq "load"} {
+    send "\r"
+    expect {
+        "yes" { puts "Model loaded successfully" }
+        "no"  { puts "Model still not loaded" }
+        timeout { puts "Load timeout" }
+    }
+} elseif {$action eq "eject"} {
+    send "e"
+    expect {
+        "no" { puts "Model ejected successfully" }
+        "yes" { puts "Model still loaded" }
+        timeout { puts "Eject timeout" }
+    }
+} else {
+    puts "Unknown action: $action"
+    exit 1
+}
+
+# Quit
+send "q"
+expect eof
