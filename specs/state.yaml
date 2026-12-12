@@ -1,10 +1,10 @@
 # state.yaml — Session State for custom_ai.nvim
 
 workflow_mode: "solo-git"
-current_epic: null
-current_task: null
-active_branch: "main"
-last_commit: "6654b9c"
+current_epic: "e03-pair-support"
+current_task: "pair-model-switching-detection"
+active_branch: "fix/nvpair-model-switching"
+last_commit: "d49fba8"
 open_pr: null
 context:
   - "Epic e01-vision-detection completed: vision capability detection with keymap gating"
@@ -30,7 +30,7 @@ decisions:
     rationale: "Solo developer, no PR needed for internal tool"
     alternatives: ["team-pr workflow", "feature branch + PR"]
 
-updated: "2026-01-10T13:30:00Z"
+updated: "2026-11-25T16:01:00Z"
 gate_results:
   assert_epic_gate:
     script: scripts/lib/assert-epic-gate.sh

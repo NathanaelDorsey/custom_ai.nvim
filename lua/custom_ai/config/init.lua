@@ -51,7 +51,7 @@ function M.get_defaults()
     -- Verbose logging: true = show INFO messages, false = only WARN/ERROR
     verbose = false,
 
-    -- Server configuration
+    -- Server configuration (single local server fallback)
     server = {
       host = "127.0.0.1",
       port = 9931,
@@ -59,13 +59,22 @@ function M.get_defaults()
       container = nil,
     },
 
+    -- Multi-endpoint configuration (e.g., local llama.cpp + NVIDIA PAIR proxies)
+    -- Example:
+    -- endpoints = {
+    --   ["local"] = { host = "127.0.0.1", port = 9931, type = "llama" },
+    --   pair      = { host = "127.0.0.1", port = 9932, type = "openai" },
+    -- }
+    endpoints = nil,
+
     -- Global fallback generation parameters
     temperature = 0.7,
     max_tokens  = 4096,
     top_p       = 0.8,
 
-    -- Vision detection: API probe on/off + filename-fallback keyword patterns
+    -- Vision detection: API probe on/off + timeout + filename-fallback keyword patterns
     vision_probe = true,
+    vision_probe_timeout_ms = 5000,
 
     -- Context gathering for completions (LSP + treesitter)
     context = {

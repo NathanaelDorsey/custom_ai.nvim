@@ -17,8 +17,16 @@ epics:
     title: "Inline Code Completion (blink.cmp integration)"
     wsjf: 84
     bcp: 39
-    status: "planned"
+    status: "completed"
     tasks_ref: "epics/e02-inline-completion/"
+
+  - id: "e03"
+    slug: "pair-support"
+    title: "NVIDIA PAIR Support & Model Switching Detection"
+    wsjf: 90
+    bcp: 15
+    status: "completed"
+    tasks_ref: "epics/e03-pair-support/"
 
 releases:
   - version: "0.1.0"
@@ -38,6 +46,12 @@ releases:
       - "e02"
     baseline: "0.2.0"
     notes: "Add togglable inline code completion via blink.cmp with project context"
+  - version: "0.4.0"
+    target_date: "2026-11-25"
+    epics:
+      - "e03"
+    baseline: "0.3.0"
+    notes: "Add NVIDIA PAIR multi-endpoint support, model switching, and model detection"
 
 # Semantic versioning:
 # MAJOR: Breaking config/API changes
