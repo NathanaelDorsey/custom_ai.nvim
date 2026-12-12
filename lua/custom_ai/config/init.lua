@@ -55,6 +55,12 @@ function M.get_defaults()
     server = {
       host = "127.0.0.1",
       port = 9931,
+      -- nvpair remote model management (broker-based, off by default)
+      nvpair_enabled = false,
+      nvpair_broker_path = "~/.local/bin/nvpair-ui-broker",
+      nvpair_cluster_dir = "~/.config/Nvidia Corporation/Personal AI Router/cluster",
+      nvpair_remote_node = "NatesPC",
+      nvpair_remote_engine = "llamacpp",
       -- container: nil/false = run on host, string = podman/docker container name
       container = nil,
     },
@@ -111,6 +117,10 @@ function M.get_defaults()
       refresh_model      = "<leader>ar",   -- Refresh model detection
       toggle_completion  = "<leader>ac",   -- Toggle AI completion on/off
       completion_trigger = "<C-space>",    -- Manual AI completion trigger (insert mode)
+      -- nvpair remote model management (requires server.nvpair_enabled = true)
+      nvpair_load        = "<leader>aL",   -- Load model on remote nvpair node
+      nvpair_eject       = "<leader>aE",   -- Eject model from remote nvpair node
+      nvpair_check       = "<leader>aC",   -- Check remote engines on nvpair node
     },
 
     -- Keymap scope: true = global (work anywhere), false = buffer-local (chat window only)

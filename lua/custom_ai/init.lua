@@ -132,6 +132,9 @@ function M.setup(opts)
   -- Always create user command for opening chat (works regardless of global_keymaps)
   vim.api.nvim_create_user_command("AIChat", M.chat, { desc = "Open AI chat window" })
   vim.api.nvim_create_user_command("AICompletionToggle", M.toggle_completion, { desc = "Toggle AI completion" })
+  vim.api.nvim_create_user_command("AIPairLoad", M.nvpair_load_model_remote, { desc = "Load model on remote nvpair node" })
+  vim.api.nvim_create_user_command("AIPairEject", M.nvpair_eject_model_remote, { desc = "Eject model from remote nvpair node" })
+  vim.api.nvim_create_user_command("AIPairCheck", M.nvpair_check_remote_engines, { desc = "Check remote engines on nvpair node" })
 end
 
 -- Set up keymaps that work from any buffer (model mgmt, file ops, tests)
@@ -145,6 +148,23 @@ function M.setup_global_keymaps()
   vim.keymap.set("n", km.edit_code, M.edit_code, { desc = "Edit whole file with AI" })
   vim.keymap.set("n", km.edit_sel, M.edit_selection, { desc = "AI edit highlighted selection" })
   vim.keymap.set("n", km.show_scripts, M.show_scripts, { desc = "Show AI startup scripts" })
+
+  -- nvpair remote model management keymaps (require server.nvpair_enabled = true)
+  if km.nvpair_load then
+    vim.keymap.set("n", km.nvpair_load, function()
+      M.nvpair_load_model_remote()
+    end, { desc = "Load model on remote nvpair node" })
+  end
+  if km.nvpair_eject then
+    vim.keymap.set("n", km.nvpair_eject, function()
+      M.nvpair_eject_model_remote()
+    end, { desc = "Eject model from remote nvpair node" })
+  end
+  if km.nvpair_check then
+    vim.keymap.set("n", km.nvpair_check, function()
+      M.nvpair_check_remote_engines()
+    end, { desc = "Check remote engines on nvpair node" })
+  end
 
   -- Completion toggle keymap
   if km.toggle_completion then
@@ -295,6 +315,211 @@ local function kill_server()
   end
 end
 
+-- ============================================================================
+-- nvpair broker API (remote model management on a PAIR cluster node)
+-- Requires server.nvpair_enabled = true. Talks JSON-RPC to the nvpair broker
+-- over stdio; routing/detection still goes through the endpoint module.
+-- ============================================================================
+
+-- Get nvpair broker path
+local function nvpair_broker_path()
+  return config.server.nvpair_broker_path or "~/.local/bin/nvpair-ui-broker"
+end
+
+-- Get nvpair cluster directory (mTLS certs)
+local function nvpair_cluster_dir()
+  return config.server.nvpair_cluster_dir or "~/.config/Nvidia Corporation/Personal AI Router/cluster"
+end
+
+-- Execute a JSON-RPC call to the nvpair broker (starts it on demand)
+local function nvpair_rpc(method, params, callback)
+  local broker_path = vim.fn.expand(nvpair_broker_path())
+  local cluster_dir = vim.fn.expand(nvpair_cluster_dir())
+
+  local job_id = vim.fn.jobstart({ broker_path, "--cluster-dir", cluster_dir }, {
+    stdin = "pipe",
+    stdout = "pipe",
+    stderr = "null",
+    cwd = vim.fn.fnamemodify(broker_path, ":h"),
+    on_stdout = function(_, data)
+      if not data then return end
+      for _, line in ipairs(data) do
+        if line and line ~= "" then
+          local ok, resp = pcall(vim.json.decode, line)
+          if ok and resp and resp.id then
+            if state.nvpair_pending and state.nvpair_pending[resp.id] then
+              local cb = state.nvpair_pending[resp.id]
+              state.nvpair_pending[resp.id] = nil
+              vim.schedule(function() cb(resp) end)
+            end
+          end
+        end
+      end
+    end,
+    on_stderr = function() end,
+  })
+
+  if job_id <= 0 then
+    vim.notify("custom_ai.nvim: Failed to start nvpair broker", vim.log.levels.ERROR)
+    return
+  end
+
+  state.nvpair_job_id = job_id
+  state.nvpair_pending = state.nvpair_pending or {}
+  state.nvpair_req_id = (state.nvpair_req_id or 0) + 1
+
+  local req_id = state.nvpair_req_id
+  state.nvpair_pending[req_id] = function(resp)
+    vim.fn.jobstop(state.nvpair_job_id)
+    state.nvpair_job_id = nil
+    callback(resp)
+  end
+
+  local req = { jsonrpc = "2.0", id = req_id, method = method, params = params or {} }
+  vim.fn.chansend(state.nvpair_job_id, vim.json.encode(req) .. "\n")
+end
+
+-- nvpair: Load model on a remote node
+local function nvpair_load_model_remote(node, engine, model, callback)
+  if not config.server.nvpair_enabled then
+    vim.notify("custom_ai.nvim: nvpair not enabled in config", vim.log.levels.WARN)
+    if callback then callback(false) end
+    return
+  end
+
+  nvpair_rpc("engine:remote-pull-model", {
+    node = node,
+    engine = engine or "llamacpp",
+    model = model,
+  }, function(resp)
+    if resp.error then
+      vim.notify("custom_ai.nvim: nvpair load failed: " .. (resp.error.message or "unknown"), vim.log.levels.ERROR)
+      if callback then callback(false) end
+    else
+      log_info("custom_ai.nvim: nvpair model loaded on " .. node)
+      if callback then callback(true) end
+    end
+  end)
+end
+
+-- nvpair: Eject model from a remote node
+local function nvpair_eject_model_remote(node, engine, model, callback)
+  if not config.server.nvpair_enabled then
+    vim.notify("custom_ai.nvim: nvpair not enabled in config", vim.log.levels.WARN)
+    if callback then callback(false) end
+    return
+  end
+
+  nvpair_rpc("engine:action", {
+    engine = engine or "llamacpp",
+    action = "unload_model",
+    params = { model = model },
+  }, function(resp)
+    if resp.error then
+      vim.notify("custom_ai.nvim: nvpair eject failed: " .. (resp.error.message or "unknown"), vim.log.levels.ERROR)
+      if callback then callback(false) end
+    else
+      log_info("custom_ai.nvim: nvpair model ejected from " .. node)
+      if callback then callback(true) end
+    end
+  end)
+end
+
+-- nvpair: Check remote engines on a node
+local function nvpair_check_remote_engines(node, callback)
+  if not config.server.nvpair_enabled then
+    if callback then callback(nil) end
+    return
+  end
+
+  nvpair_rpc("engine:remote-get-installed", { node = node }, function(resp)
+    if resp.error then
+      vim.notify("custom_ai.nvim: nvpair remote check failed: " .. (resp.error.message or "unknown"), vim.log.levels.ERROR)
+      if callback then callback(nil) end
+    else
+      if callback then callback(resp.result) end
+    end
+  end)
+end
+
+-- Pick a configured model as "key: name" (same shape as switch_model choices)
+local function nvpair_select_model(prompt, on_pick)
+  local choices = {}
+  for key, name in pairs(config.models or {}) do
+    table.insert(choices, key .. ": " .. name)
+  end
+  table.sort(choices)
+  vim.ui.select(choices, { prompt = prompt, format_item = function(item) return item end }, function(choice)
+    if not choice then return end
+    local model_key = choice:match("^([%w_]+):")
+    on_pick(model_key, config.models[model_key] or choice)
+  end)
+end
+
+-- Load a model on the remote nvpair node (user command / keymap)
+function M.nvpair_load_model_remote()
+  if not config.server.nvpair_enabled then
+    vim.notify("custom_ai.nvim: nvpair not enabled. Set server.nvpair_enabled = true in config.", vim.log.levels.WARN)
+    return
+  end
+
+  local node = config.server.nvpair_remote_node or "NatesPC"
+  local engine = config.server.nvpair_remote_engine or "llamacpp"
+
+  nvpair_select_model("Select model to load on " .. node .. " (" .. engine .. "):", function(_, model_id)
+    vim.notify("custom_ai.nvim: Loading " .. model_id .. " on " .. node .. "...", vim.log.levels.INFO)
+    nvpair_load_model_remote(node, engine, model_id, function(success)
+      if success then
+        vim.notify("custom_ai.nvim: Model loaded on " .. node, vim.log.levels.INFO)
+      end
+    end)
+  end)
+end
+
+-- Eject a model from the remote nvpair node (user command / keymap)
+function M.nvpair_eject_model_remote()
+  if not config.server.nvpair_enabled then
+    vim.notify("custom_ai.nvim: nvpair not enabled. Set server.nvpair_enabled = true in config.", vim.log.levels.WARN)
+    return
+  end
+
+  local node = config.server.nvpair_remote_node or "NatesPC"
+  local engine = config.server.nvpair_remote_engine or "llamacpp"
+
+  nvpair_select_model("Select model to eject from " .. node .. " (" .. engine .. "):", function(_, model_id)
+    vim.notify("custom_ai.nvim: Ejecting " .. model_id .. " from " .. node .. "...", vim.log.levels.INFO)
+    nvpair_eject_model_remote(node, engine, model_id, function(success)
+      if success then
+        vim.notify("custom_ai.nvim: Model ejected from " .. node, vim.log.levels.INFO)
+      end
+    end)
+  end)
+end
+
+-- Check remote engines on the nvpair node (user command / keymap)
+function M.nvpair_check_remote_engines()
+  if not config.server.nvpair_enabled then
+    vim.notify("custom_ai.nvim: nvpair not enabled. Set server.nvpair_enabled = true in config.", vim.log.levels.WARN)
+    return
+  end
+
+  local node = config.server.nvpair_remote_node or "NatesPC"
+  vim.notify("custom_ai.nvim: Checking engines on " .. node .. "...", vim.log.levels.INFO)
+
+  nvpair_check_remote_engines(node, function(result)
+    if result and result.engines then
+      local lines = { "=== Remote Engines on " .. node .. " ===" }
+      for _, eng in ipairs(result.engines) do
+        table.insert(lines, string.format("  %s: installed=%s running=%s healthy=%s port=%s",
+          eng.engine, tostring(eng.installed), tostring(eng.running), tostring(eng.healthy), tostring(eng.port)))
+      end
+      vim.notify(table.concat(lines, "\n"), vim.log.levels.INFO, { title = "nvpair Remote Engines" })
+    else
+      vim.notify("custom_ai.nvim: Failed to get remote engines", vim.log.levels.ERROR)
+    end
+  end)
+end
+
 -- Start llama.cpp server for a model key (no-op for PAIR-managed models)
 local function start_server(model_key)
   local ep, ep_name = current_endpoint(model_key)
@@ -320,7 +545,7 @@ local function start_server(model_key)
   log_info("custom_ai.nvim: Starting server: " .. script)
 
   -- Run script (user's script handles container vs host)
-  local job_id = vim.fn.jobstart({ "bash", "-c", "cd ~ && " .. script }, {
+  local _job_id = vim.fn.jobstart({ "bash", "-c", "cd ~ && " .. script }, {
     on_stdout = function(_, data)
       if data then
         for _, line in ipairs(data) do
