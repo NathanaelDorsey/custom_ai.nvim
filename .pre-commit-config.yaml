@@ -1,0 +1,11 @@
+# Pre-commit hooks for custom_ai.nvim (Lua plugin, no build/lint step).
+# Runs via the global git template hook. Keep lines < 80 chars.
+repos:
+  - repo: local
+    hooks:
+      # Secret scanning (same intent as .git/hooks/pre-commit TruffleHog hook)
+      - id: trufflehog
+        name: TruffleHog secret scan
+        entry: trufflehog filesystem --fail --no-verification --no-update
+        language: system
+        pass_filenames: true
