@@ -52,6 +52,13 @@ return {
     container = nil,
   },
 
+  -- Optional multi-endpoint configuration (e.g., for NVIDIA PAIR alongside local llama.cpp)
+  -- endpoints = {
+  --   ["local"] = { host = "127.0.0.1", port = 9931, type = "llama" },
+  --   pair = { host = "127.0.0.1", port = 8080, type = "openai" },        -- PAIR llamacpp facade
+  --   pair_ollama = { host = "127.0.0.1", port = 11434, type = "ollama" }, -- PAIR ollama facade
+  -- },
+
   -- Verbose logging: true = show INFO messages, false = only WARN/ERROR (default: false)
   verbose = false,
 
@@ -92,6 +99,7 @@ return {
   -- ============================================================
   -- These override global defaults (temperature, max_tokens, top_p)
   -- Supports nested 'completion' table for inline completion settings
+  -- Optional: set `endpoint` + `model_id` for PAIR / multi-endpoint models
   -- Keys MUST match the models table above
   model_config = {
     -- Example for a coding model:
@@ -100,6 +108,13 @@ return {
     --   top_p = 0.95,
     --   max_tokens = 8192,
     --   completion = { max_lines = 10, temperature = 0.1 }
+    -- },
+    -- Example for a PAIR model:
+    -- pair_coder = {
+    --   endpoint = "pair",
+    --   model_id = "bartowski/Qwen2.5-Coder-7B-Instruct-GGUF:Q4_K_M",
+    --   temperature = 0.2,
+    --   max_tokens = 8192,
     -- },
     -- Example for a vision model with longer completions:
     -- vision = {

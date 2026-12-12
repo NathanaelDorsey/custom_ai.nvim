@@ -28,9 +28,11 @@ return {
   endpoints = {
     -- Local llama.cpp server (started via scripts on port 9931)
     ["local"] = { host = "127.0.0.1", port = 9931, type = "llama" },
-    -- NVPAIR proxy (OpenAI-compatible API on port 9932)
+    -- NVPAIR proxy (OpenAI-compatible llamacpp facade on port 9932)
     -- Routes to cluster models (both local & remote nodes)
     pair  = { host = "127.0.0.1", port = 9932, type = "openai" },
+    -- NVPAIR Ollama facade (on port 11434)
+    pair_ollama = { host = "127.0.0.1", port = 11434, type = "ollama" },
   },
 
   -- Verbose logging: true = show INFO messages, false = only WARN/ERROR
@@ -61,7 +63,6 @@ return {
     pair_llama31_8b    = "Llama-3.1-8B Q4 (PAIR: 128K native, general)",
     pair_nemotron_30b  = "Nemotron-3.5-Lightning-30B Q4 (PAIR: 128K, MoE)",
     pair_qwen3_coder_30b = "Qwen3-Coder-30B Q4 (PAIR: 256K, MoE, agentic)",
-    pair_inkling       = "Inkling-2-Mini Q4 (PAIR: 4K vision, MoE)",
     pair_wizard_vicuna = "Wizard-Vicuna-13B Q4 (PAIR: Ollama, general chat)",
   },
 
@@ -116,7 +117,7 @@ return {
     -- NVPAIR models (via NVPAIR proxy on port 9932)
     pair_qwen25_coder = {
       endpoint = "pair",
-      model_id = "Qwen/Qwen2.5-Coder-7B-GGUF:Q4_K_M",
+      model_id = "bartowski/Qwen2.5-Coder-7B-Instruct-GGUF:Q4_K_M",
       temperature = 0.2,
       top_p = 0.95,
       max_tokens = 8192,
@@ -148,7 +149,7 @@ return {
     },
     pair_qwen35_4b = {
       endpoint = "pair",
-      model_id = "unsloth/Qwen3.5-4B-GGUF:Q4_K_M",
+      model_id = "ggml-org/Qwen3.5-4B-GGUF:Q4_K_M",
       temperature = 0.5,
       top_p = 0.9,
       max_tokens = 2048,
@@ -186,16 +187,8 @@ return {
       max_tokens = 8192,
       completion = { max_lines = 20, temperature = 0.1, top_p = 0.95, max_tokens = 256 }
     },
-    pair_inkling = {
-      endpoint = "pair",
-      model_id = "unsloth/Inkling-2-Mini-GGUF:Q4_K_M",
-      temperature = 0.7,
-      top_p = 0.8,
-      max_tokens = 4096,
-      completion = { max_lines = 1, temperature = 0.2, top_p = 0.8, max_tokens = 64, stop_sequences = { "\n" } }
-    },
     pair_wizard_vicuna = {
-      endpoint = "pair",
+      endpoint = "pair_ollama",
       model_id = "wizard-vicuna:13b-q4_K_M",
       temperature = 0.7,
       top_p = 0.9,

@@ -35,6 +35,7 @@ local CompletionItemKind = {
 local config_ref = nil
 local state_ref = nil
 local context_module = nil
+local endpoint = require("custom_ai.endpoint")
 
 -- Completion request queue state
 local completion_queue = {
@@ -53,7 +54,8 @@ end
 -- Pre-flight server check: quick HEAD/GET to /v1/models with 1s timeout
 -- Returns true if server is reachable, false otherwise
 local function preflight_check(callback)
-  local models_url = string.format("http://%s:%d/v1/models", config_ref.server.host, config_ref.server.port)
+  local ep = endpoint.get_endpoint(config_ref, state_ref)
+  local models_url = endpoint.models_url(ep, config_ref and config_ref.server)
   local handle = vim.system(
     { "curl", "-s", "-I", "-m", "1", models_url },
     { text = true, timeout = 1000 },
@@ -227,8 +229,16 @@ function M.request_completion(context, callback)
     local timeout_ms = resolved_cfg.timeout_ms
     local max_lines = resolved_cfg.max_lines
 
+    local ep, ep_name = endpoint.get_endpoint(config_ref, state_ref)
+    local model_id = endpoint.resolve_model_id(config_ref, state_ref)
+    local is_pair = endpoint.is_pair_endpoint(ep, ep_name, config_ref.model_config and config_ref.model_config[state_ref.current_model_key])
+    local effective_timeout = resolved_cfg.timeout_ms
+    if is_pair and effective_timeout == 5000 then
+      effective_timeout = 15000
+    end
+
     local json = vim.json.encode({
-      model = config_ref.default_model,
+      model = model_id,
       prompt = prompt,
       stream = false,
       temperature = temperature,
@@ -247,11 +257,11 @@ function M.request_completion(context, callback)
     f:write(json)
     f:close()
 
-    local completions_url = string.format("http://%s:%d/v1/completions", config_ref.server.host, config_ref.server.port)
+    local completions_url = endpoint.completions_url(ep, config_ref and config_ref.server)
 
     local handle = vim.system(
       { "curl", "-s", "-X", "POST", completions_url, "-H", "Content-Type: application/json", "-d", "@" .. tmp_file },
-      { text = true, timeout = timeout_ms },
+      { text = true, timeout = effective_timeout },
       function(result)
         vim.schedule(function()
           os.remove(tmp_file)

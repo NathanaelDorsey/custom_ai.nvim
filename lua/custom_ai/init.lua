@@ -27,6 +27,7 @@ local M = {}
 -- ---------------------------------------------------------------------------
 
 local config_loader = require("custom_ai.config")
+local endpoint = require("custom_ai.endpoint")
 
 -- ---------------------------------------------------------------------------
 -- Module state
@@ -39,9 +40,16 @@ local state = {
   queue = {},
   sending = false,
   detected_model = nil,
+  detected_model_id = nil,
+  detected_model_meta = nil,
+  detected_load_state = nil,
   detected_vision = false,
   server_pid = nil,
   current_model_key = nil,
+  current_model_id = nil,
+  current_endpoint_name = nil,
+  configured_default_model = nil,
+  dynamic_models = {},
   completion_enabled = true,
 }
 
@@ -61,7 +69,12 @@ function M.setup(opts)
     config.default_model = next(config.models)
   end
 
+  state.configured_default_model = config.default_model
   state.current_model_key = config.default_model
+  state.current_model_id = endpoint.resolve_model_id(config, state, state.current_model_key)
+  local _, init_ep_name = endpoint.get_endpoint(config, state, state.current_model_key)
+  state.current_endpoint_name = init_ep_name
+  state.dynamic_models = {}
 
   -- Initialize completion module with config/state refs
   local completion = require("custom_ai.completion")
@@ -154,14 +167,39 @@ end
 -- Helpers
 -- ---------------------------------------------------------------------------
 
--- Get server host from config
-local function server_host()
-  return config.server and config.server.host or "127.0.0.1"
+-- Get current endpoint config and name for a model key (or active model)
+local function current_endpoint(model_key)
+  return endpoint.get_endpoint(config, state, model_key)
 end
 
--- Get server port from config
-local function server_port()
-  return config.server and config.server.port or 9931
+-- Get current API model identifier for a model key (or active model)
+local function current_model_id(model_key)
+  return endpoint.resolve_model_id(config, state, model_key)
+end
+
+-- Get human-readable display name for a model key
+local function model_display_name(key_or_id)
+  if not key_or_id then return "no model running" end
+  if config.models and config.models[key_or_id] then
+    return config.models[key_or_id]
+  end
+  return tostring(key_or_id)
+end
+
+-- Expose endpoint/model helpers publicly
+M.current_endpoint = current_endpoint
+M.current_model_id = current_model_id
+
+-- Get server host from active endpoint or config.server
+local function server_host(model_key)
+  local ep = current_endpoint(model_key)
+  return (ep and ep.host) or (config.server and config.server.host) or "127.0.0.1"
+end
+
+-- Get server port from active endpoint or config.server
+local function server_port(model_key)
+  local ep = current_endpoint(model_key)
+  return (ep and ep.port) or (config.server and config.server.port) or 9931
 end
 
 -- Get container name from config (nil/false = run on host)
@@ -169,14 +207,16 @@ local function server_container()
   return config.server and config.server.container
 end
 
--- Build API URL
-local function api_url()
-  return string.format("http://%s:%d/v1/chat/completions", server_host(), server_port())
+-- Build API URL for chat completions
+local function api_url(model_key)
+  local ep = current_endpoint(model_key)
+  return endpoint.chat_url(ep, config.server)
 end
 
 -- Build models URL
-local function models_url()
-  return string.format("http://%s:%d/v1/models", server_host(), server_port())
+local function models_url(model_key)
+  local ep = current_endpoint(model_key)
+  return endpoint.models_url(ep, config.server)
 end
 
 -- Verbose logging helper
@@ -230,7 +270,7 @@ local function ensure_container_running()
   return true
 end
 
--- Kill existing llama.cpp server (container-aware)
+-- Kill existing local llama.cpp server (container-aware and port-scoped so PAIR's managed engine is never killed)
 local function kill_server()
   if state.server_pid then
     vim.fn.jobstart({ "kill", "-9", tostring(state.server_pid) }, { detach = true })
@@ -247,14 +287,23 @@ local function kill_server()
     -- Kill inside container where llama-server runs
     vim.fn.jobstart({ "podman", "exec", container, "pkill", "-9", "-f", "llama-server" }, { detach = true })
   else
-    -- Kill on host
-    vim.fn.jobstart({ "pkill", "-9", "-f", "llama-server" }, { detach = true })
-    vim.fn.jobstart({ "pkill", "-f", "llama serve" }, { detach = true })
+    -- Kill only the local standalone server port on host (never blanket-kill PAIR's managed llama-server on 8081)
+    local local_ep = (config.endpoints and config.endpoints["local"]) or config.server
+    local local_port = (local_ep and local_ep.port) or 9931
+    local port_pattern = string.format("llama-server.*(--port|-p)[= ]+%d", local_port)
+    vim.fn.jobstart({ "pkill", "-9", "-f", port_pattern }, { detach = true })
   end
 end
 
--- Start llama.cpp server for a model key
+-- Start llama.cpp server for a model key (no-op for PAIR-managed models)
 local function start_server(model_key)
+  local ep, ep_name = current_endpoint(model_key)
+  local model_cfg = config.model_config and config.model_config[model_key]
+  if endpoint.is_pair_endpoint(ep, ep_name, model_cfg) then
+    log_info("custom_ai.nvim: Using PAIR endpoint (" .. endpoint.root_url(ep, config.server) .. "); skipping local server startup")
+    return true
+  end
+
   local script = config.scripts and config.scripts[model_key]
   if not script then
     vim.notify("custom_ai.nvim: No startup script for model: " .. tostring(model_key), vim.log.levels.ERROR)
@@ -295,7 +344,7 @@ local function start_server(model_key)
 
   -- Verify server is up via API
   vim.defer_fn(function()
-    local verify_url = models_url()
+    local verify_url = models_url(model_key)
     vim.system({ "curl", "-s", verify_url }, { text = true }, function(result)
       vim.schedule(function()
         if result.code == 0 and result.stdout and result.stdout:match("models") then
@@ -310,92 +359,137 @@ local function start_server(model_key)
   return true
 end
 
--- Strip path and .gguf extension from a model id, returning the bare filename
+-- Strip path, .gguf extension, and :quant suffix from a model id, returning the bare filename
 local function parse_model_filename(model_id)
-  if not model_id or model_id == "" then return nil end
-  local filename = model_id:match("([^/]+)%.gguf$") or model_id:match("([^/]+)$")
-  if not filename or filename == "" then return nil end
-  return filename:gsub("%.gguf$", "")
+  return endpoint.parse_model_filename(model_id)
 end
 
--- Detect running server and get model name
+-- Query Ollama /api/ps for loaded models when endpoint is an Ollama proxy
+local function fetch_ollama_loaded_set(ep)
+  local url = endpoint.ollama_ps_url(ep, config.server)
+  local res = vim.system({ "curl", "-s", "-m", "1", url }, { text = true }):wait()
+  if res.code ~= 0 or not res.stdout or res.stdout == "" then
+    return nil
+  end
+  local ok, ps_data = pcall(vim.json.decode, res.stdout)
+  if not ok or type(ps_data) ~= "table" or type(ps_data.models) ~= "table" then
+    return nil
+  end
+  local set = {}
+  for _, m in ipairs(ps_data.models) do
+    local name = m.model or m.name
+    if type(name) == "string" and name ~= "" then
+      set[name:lower()] = true
+    end
+  end
+  return set
+end
+
+-- Detect running server across configured endpoints (active endpoint first) and identify active model
 -- Synchronous: uses vim.system(...):wait() which blocks until curl completes
 local function detect_running_model()
-  local result = vim.system({ "curl", "-s", "-m", "3", models_url() }, { text = true }):wait()
+  local endpoints_to_check = endpoint.all_endpoints(config, state)
+  local last_err = nil
+  local fallback = nil
 
-  if result.code == 0 and result.stdout and result.stdout ~= "" then
-    local ok, data = pcall(vim.json.decode, result.stdout)
-    if ok and data and data.data and data.data[1] and data.data[1].id then
-      local model_id = data.data[1].id or ""
-      local model_filename = model_id:match("([^/]+)%.gguf$") or model_id
-      local filename_lower = model_filename:lower()
-      local filename_no_ext = filename_lower:gsub("%.gguf$", "")
+  local function commit_candidate(cand)
+    if not cand.matched_key then
+      state.dynamic_models[cand.selected_item.id] = {
+        id = cand.selected_item.id,
+        endpoint_name = cand.ep_name,
+        meta = cand.selected_item,
+      }
+    end
+    state.detected_model = cand.resolved_key
+    state.detected_model_id = cand.selected_item.id
+    state.detected_model_meta = cand.selected_item
+    state.detected_load_state = cand.load_state
+    state.current_endpoint_name = cand.ep_name
+    return cand.resolved_key, cand.display, cand.selected_item.id, cand.ep_name, cand.load_state, cand.selected_item, cand.is_pair
+  end
 
-      for key, name in pairs(config.models) do
-        local name_lower = name:lower()
-        local matched = false
+  for _, entry in ipairs(endpoints_to_check) do
+    local ep_url = endpoint.models_url(entry.ep, config.server)
+    local result = vim.system({ "curl", "-s", "-m", "2", ep_url }, { text = true }):wait()
 
-        -- Explicit filename-based matching (checked first to avoid false positives)
-        if key == "vision" and filename_lower:find("llava") then
-          matched = true
-        elseif key == "allrounder" and filename_lower:find("nemotron") then
-          matched = true
-        elseif key == "coder" and filename_lower:find("qwen3") and filename_lower:find("8b") then
-          matched = true
-        elseif key == "specialist" and filename_lower:find("qwen2%.5") then
-          matched = true
-        elseif key == "efficient" and filename_lower:find("qwen3%.5") then
-          matched = true
-        elseif key == "inkling_iq4" and filename_lower:find("inkling") and filename_lower:find("iq4") then
-          matched = true
-        elseif key == "coder_yarn" and filename_lower:find("qwen3") and filename_lower:find("8b") then
-          matched = true
+    if result.code == 0 and result.stdout and result.stdout ~= "" then
+      local ok, data = pcall(vim.json.decode, result.stdout)
+      if ok and type(data) == "table" and type(data.data) == "table" and #data.data > 0 then
+        local loaded_set = nil
+        if entry.ep.type == "ollama" or entry.url:match(":11434$") then
+          loaded_set = fetch_ollama_loaded_set(entry.ep)
         end
 
-        -- Fallback: fuzzy name matching (filename in name only)
-        if not matched then
-          if name_lower:find(filename_no_ext, 1, true) then
-            matched = true
+        local selected_item, matched_key, load_state, is_pair = endpoint.select_active_item(
+          config, state, data, entry.name, entry.ep, loaded_set
+        )
+
+        if selected_item then
+          local resolved_key = matched_key or selected_item.id
+          local display = matched_key and model_display_name(matched_key) or selected_item.id
+          local cand = {
+            selected_item = selected_item,
+            matched_key = matched_key,
+            resolved_key = resolved_key,
+            display = display,
+            ep_name = entry.name,
+            load_state = load_state,
+            is_pair = is_pair,
+          }
+
+          if load_state == "loaded" or load_state == "loading" then
+            return commit_candidate(cand)
+          elseif not fallback then
+            fallback = cand
           end
         end
-
-        if matched then
-          state.detected_model = key
-          return key, name, model_id
-        end
+      elseif ok and type(data) == "table" and data.error then
+        last_err = tostring(data.error.message or data.error)
+      else
+        last_err = "JSON decode failed: " .. tostring(result.stdout:sub(1, 200))
       end
-
-      state.detected_model = model_id
-      return model_id, model_id, model_id
     else
-      vim.notify("custom_ai.nvim: JSON decode failed: " .. tostring(result.stdout:sub(1, 200)), vim.log.levels.WARN)
+      last_err = "curl failed (code=" .. tostring(result.code) .. ", stderr=" .. tostring((result.stderr or ""):sub(1, 200)) .. ")"
     end
-  else
-    vim.notify("custom_ai.nvim: curl failed (code=" .. tostring(result.code) .. ", stderr=" .. tostring(result.stderr:sub(1, 200)) .. ")", vim.log.levels.WARN)
+  end
+
+  if fallback then
+    return commit_candidate(fallback)
+  end
+
+  if last_err then
+    log_info("custom_ai.nvim: Model detection failed: " .. last_err)
   end
 
   state.detected_model = nil
+  state.detected_model_id = nil
+  state.detected_model_meta = nil
+  state.detected_load_state = nil
   return nil, "no model running", nil
 end
 
--- Asynchronously fetch the running model id from GET /v1/models
+-- Asynchronously fetch the active model id (and metadata) from GET /v1/models
 local function fetch_model_id(on_complete)
-  vim.system({ "curl", "-s", "-m", "2", models_url() }, { text = true }, function(result)
+  local ep, ep_name = current_endpoint()
+  local url = endpoint.models_url(ep, config.server)
+  vim.system({ "curl", "-s", "-m", "2", url }, { text = true }, function(result)
     vim.schedule(function()
       local model_id = nil
+      local selected_item = nil
       if result.code == 0 and result.stdout and result.stdout ~= "" then
         local ok, data = pcall(vim.json.decode, result.stdout)
-        if ok and data and data.data and data.data[1] and data.data[1].id then
-          model_id = data.data[1].id
+        if ok and data and data.data and #data.data > 0 then
+          selected_item = endpoint.select_active_item(config, state, data, ep_name, ep)
+          model_id = selected_item and selected_item.id or nil
         end
       end
-      on_complete(model_id)
+      on_complete(model_id, selected_item)
     end)
   end)
 end
 
 -- Detect vision capability from the model filename using config.vision_keywords.
--- Strips path and .gguf extension, then does a case-insensitive substring
+-- Strips path, .gguf extension, and :quant suffix, then does a case-insensitive substring
 -- match against each keyword (both lowered). Returns result via on_complete(vision_ok).
 -- If model_id is not provided, fetches it asynchronously from /v1/models.
 local function detect_vision_from_filename(model_id, on_complete)
@@ -446,16 +540,19 @@ local function write_temp_json(payload)
 end
 
 -- POST probe payload to the chat API asynchronously; invoke on_complete(vision_ok)
-local function make_probe_request(payload, on_complete)
+local function make_probe_request(payload, on_complete, target_url)
   local tmp_file = write_temp_json(payload)
   if not tmp_file then
     vim.schedule(function() on_complete(false) end)
     return
   end
 
+  local url = target_url or api_url()
+  local timeout_ms = config.vision_probe_timeout_ms or 5000
+
   vim.system(
-    { "curl", "-s", "-X", "POST", api_url(), "-H", "Content-Type: application/json", "-d", "@" .. tmp_file },
-    { text = true, timeout = 500 },
+    { "curl", "-s", "-X", "POST", url, "-H", "Content-Type: application/json", "-d", "@" .. tmp_file },
+    { text = true, timeout = timeout_ms },
     function(result)
       vim.schedule(function()
         os.remove(tmp_file)
@@ -476,19 +573,22 @@ end
 -- Probe vision capability via the API: sends a minimal chat request with a
 -- dummy image_url content part. Runs asynchronously via vim.system callback.
 -- Invokes on_complete(vision_ok) when the probe settles.
-local function detect_vision_via_probe(model_id, on_complete)
+local function detect_vision_via_probe(model_id, on_complete, target_url)
   local payload = probe_request_payload(model_id)
-  make_probe_request(payload, on_complete)
+  make_probe_request(payload, on_complete, target_url)
 end
 
--- Detect vision capability: API probe first, filename fallback second.
---   config.vision_probe == true  → probe API; on success return true
---                                 on failure/timeout → warn + filename fallback
---   config.vision_probe == false → skip probe, warn + filename fallback
+-- Detect vision capability:
+--   1. PAIR /v1/models architecture.input_modalities metadata (if present)
+--   2. Explicit per-model model_config[key].vision boolean (if set)
+--   3. API probe (skipped on unloaded PAIR models to avoid unintended cold-load)
+--   4. Filename keyword fallback
 -- Sets state.detected_vision and invokes on_complete(vision_ok).
-local function detect_vision_capability(model_id, on_complete)
-  local function use_fallback()
-    vim.notify("custom_ai.nvim: Using filename fallback for vision detection", vim.log.levels.WARN)
+local function detect_vision_capability(model_id, on_complete, model_meta)
+  local function use_fallback(quiet)
+    if not quiet then
+      vim.notify("custom_ai.nvim: Using filename fallback for vision detection", vim.log.levels.WARN)
+    end
     detect_vision_from_filename(model_id, function(vision)
       state.detected_vision = vision
       if on_complete then on_complete(vision) end
@@ -501,8 +601,29 @@ local function detect_vision_capability(model_id, on_complete)
     return
   end
 
+  local meta = model_meta or (state.detected_model_id == model_id and state.detected_model_meta) or nil
+  local meta_vision = endpoint.extract_vision_from_meta(meta)
+  if meta_vision ~= nil then
+    state.detected_vision = meta_vision
+    if on_complete then on_complete(meta_vision) end
+    return
+  end
+
+  local model_cfg = state.current_model_key and config.model_config and config.model_config[state.current_model_key]
+  if model_cfg and type(model_cfg.vision) == "boolean" then
+    state.detected_vision = model_cfg.vision
+    if on_complete then on_complete(model_cfg.vision) end
+    return
+  end
+
   if config.vision_probe == false then
-    return use_fallback()
+    return use_fallback(false)
+  end
+
+  -- Avoid triggering a cold model load on PAIR just for a vision probe
+  local ep, ep_name = current_endpoint()
+  if endpoint.is_pair_endpoint(ep, ep_name, model_cfg) and state.detected_load_state == "unloaded" then
+    return use_fallback(true)
   end
 
   detect_vision_via_probe(model_id, function(vision_ok)
@@ -510,37 +631,48 @@ local function detect_vision_capability(model_id, on_complete)
       state.detected_vision = true
       if on_complete then on_complete(true) end
     else
-      use_fallback()
+      use_fallback(false)
     end
-  end)
+  end, api_url())
 end
 
 -- ---------------------------------------------------------------------------
 -- Public API
 -- ---------------------------------------------------------------------------
 
+local function apply_detected_model(key, name, model_id, ep_name)
+  state.current_model_key = key
+  state.current_model_id = model_id
+  state.current_endpoint_name = ep_name
+  config.default_model = name
+end
+
+local function format_endpoint_list()
+  local urls = {}
+  for _, entry in ipairs(endpoint.all_endpoints(config, state)) do
+    table.insert(urls, entry.url .. " (" .. entry.name .. ")")
+  end
+  if #urls == 0 then
+    local srv = config.server or { host = "127.0.0.1", port = 9931 }
+    return (srv.host or "127.0.0.1") .. ":" .. tostring(srv.port or 9931)
+  end
+  return table.concat(urls, ", ")
+end
+
 function M.check_server_on_startup()
   local function try_detect(attempt)
-    local key, name, model_id = detect_running_model()
+    local key, name, model_id, ep_name, load_state, item = detect_running_model()
     if key then
-      for k, v in pairs(config.models) do
-        if v == name or name:find(k) then
-          config.default_model = v
-          state.current_model_key = k
-          break
-        end
-      end
-      if not config.default_model:find(name) then
-        config.default_model = name
-      end
+      apply_detected_model(key, name, model_id, ep_name)
 
-      -- Detect vision capability (API probe first, filename fallback)
+      -- Detect vision capability (PAIR metadata / config / probe / filename fallback)
       detect_vision_capability(model_id, function(has_vision)
         state.detected_vision = has_vision
         log_info("custom_ai.nvim: Vision: " .. (has_vision and "enabled" or "disabled"))
-      end)
+      end, item)
 
-      log_info("custom_ai.nvim: Server detected: " .. config.default_model)
+      local status_info = load_state and (" [" .. load_state .. "]") or ""
+      log_info("custom_ai.nvim: Server detected (" .. tostring(ep_name) .. "): " .. config.default_model .. status_info)
     else
       if attempt < 5 then
         log_info("custom_ai.nvim: Server not ready, retrying in 3s... (attempt " .. attempt .. "/5)")
@@ -550,14 +682,22 @@ function M.check_server_on_startup()
         return
       else
         config.default_model = "no model running"
+        state.detected_vision = false
         local lines = {
           "=== AI Server Not Running ===",
-          "No llama.cpp server detected on " .. config.server.host .. ":" .. config.server.port,
-          "",
-          "Start one of these scripts in a terminal:",
+          "No AI server detected on: " .. format_endpoint_list(),
         }
-        for key, script in pairs(config.scripts) do
-          table.insert(lines, "  " .. script .. "  # " .. key)
+        if config.scripts and next(config.scripts) ~= nil then
+          table.insert(lines, "")
+          table.insert(lines, "Start a local script in a terminal (or start PAIR):")
+          local script_keys = {}
+          for skey in pairs(config.scripts) do
+            table.insert(script_keys, skey)
+          end
+          table.sort(script_keys)
+          for _, skey in ipairs(script_keys) do
+            table.insert(lines, "  " .. config.scripts[skey] .. "  # " .. skey)
+          end
         end
         table.insert(lines, "")
         table.insert(lines, "Vision: disabled")
@@ -570,22 +710,25 @@ function M.check_server_on_startup()
 end
 
 function M.refresh_model()
-  local key, name = detect_running_model()
+  local key, name, model_id, ep_name, load_state, item = detect_running_model()
   if key then
-    for k, v in pairs(config.models) do
-      if v == name or name:find(k) then
-        config.default_model = v
-        state.current_model_key = k
-        break
-      end
+    apply_detected_model(key, name, model_id, ep_name)
+
+    -- Synchronously reflect authoritative metadata/config vision state if known
+    local meta_vision = endpoint.extract_vision_from_meta(item)
+    local model_cfg = config.model_config and config.model_config[key]
+    if meta_vision ~= nil then
+      state.detected_vision = meta_vision
+    elseif model_cfg and type(model_cfg.vision) == "boolean" then
+      state.detected_vision = model_cfg.vision
     end
-    if not config.default_model:find(name) then
-      config.default_model = name
-    end
-    log_info("custom_ai.nvim: Detected model: " .. config.default_model)
+
+    local status_info = load_state and (" [" .. load_state .. "]") or ""
+    log_info("custom_ai.nvim: Detected model (" .. tostring(ep_name) .. "): " .. config.default_model .. status_info)
   else
     config.default_model = "no model running"
-    vim.notify("custom_ai.nvim: No llama.cpp server running on " .. config.server.host .. ":" .. config.server.port, vim.log.levels.WARN)
+    state.detected_vision = false
+    vim.notify("custom_ai.nvim: No AI server running on " .. format_endpoint_list(), vim.log.levels.WARN)
   end
   return config.default_model
 end
@@ -600,103 +743,392 @@ end
 -- setup_keymaps is defined later in this chunk.
 local setup_keymaps
 
-function M.switch_model()
-  local choices = {}
-  for key, name in pairs(config.models) do
-    table.insert(choices, key .. ": " .. name)
+local function update_chat_vision_and_keymaps(model_id, model_meta)
+  detect_vision_capability(model_id, function(has_vision)
+    state.detected_vision = has_vision
+    log_info("custom_ai.nvim: Vision: " .. (has_vision and "enabled" or "disabled"))
+    if state.buf and vim.api.nvim_buf_is_valid(state.buf) then
+      M.write_to_buf(state.buf, state.win, { "Vision: " .. (has_vision and "enabled" or "disabled") })
+    end
+    if state.buf and vim.api.nvim_buf_is_valid(state.buf) and state.win and vim.api.nvim_win_is_valid(state.win) then
+      setup_keymaps(state.buf, state.win, state.messages, state.detected_vision)
+    end
+  end, model_meta)
+end
+
+-- Query PAIR endpoints briefly to annotate status and discover unconfigured cluster models
+local function fetch_pair_inventories()
+  local inventories = {}
+  for _, ep_entry in ipairs(endpoint.all_endpoints(config, state)) do
+    if endpoint.is_pair_endpoint(ep_entry.ep, ep_entry.name) then
+      local url = endpoint.models_url(ep_entry.ep, config.server)
+      local res = vim.system({ "curl", "-s", "-m", "1", url }, { text = true }):wait()
+      if res.code == 0 and res.stdout and res.stdout ~= "" then
+        local ok, data = pcall(vim.json.decode, res.stdout)
+        if ok and type(data) == "table" and type(data.data) == "table" then
+          local loaded_set = nil
+          if ep_entry.ep.type == "ollama" or ep_entry.url:match(":11434$") then
+            loaded_set = fetch_ollama_loaded_set(ep_entry.ep)
+          end
+          local by_id = {}
+          for _, item in ipairs(data.data) do
+            if type(item) == "table" and type(item.id) == "string" and item.id ~= "" then
+              local st_val = type(item.status) == "table" and item.status.value or nil
+              if not st_val and loaded_set then
+                st_val = loaded_set[item.id:lower()] and "loaded" or "unloaded"
+              end
+              by_id[item.id] = { item = item, status = st_val }
+            end
+          end
+          inventories[ep_entry.name] = {
+            items = data.data,
+            by_id = by_id,
+          }
+        end
+      end
+    end
   end
+  return inventories
+end
+
+local function find_inventory_entry(inv, target_id)
+  if not inv or not target_id then return nil end
+  if inv.by_id[target_id] then
+    return inv.by_id[target_id]
+  end
+  for id, info in pairs(inv.by_id) do
+    if endpoint.models_equal(id, target_id) then
+      return info
+    end
+  end
+  return nil
+end
+
+function M.switch_model()
+  local pair_inventories = fetch_pair_inventories()
+  local choices = {}
+  local choice_map = {}
+
+  local sorted_keys = {}
+  for key in pairs(config.models or {}) do
+    table.insert(sorted_keys, key)
+  end
+  table.sort(sorted_keys, function(a, b)
+    local a_ep, a_ep_name = current_endpoint(a)
+    local b_ep, b_ep_name = current_endpoint(b)
+    local a_pair = endpoint.is_pair_endpoint(a_ep, a_ep_name, config.model_config and config.model_config[a])
+    local b_pair = endpoint.is_pair_endpoint(b_ep, b_ep_name, config.model_config and config.model_config[b])
+    if a_pair ~= b_pair then
+      return not a_pair -- local models first, then PAIR models
+    end
+    return a < b
+  end)
+
+  local seen_pair_ids = {}
+  for _, key in ipairs(sorted_keys) do
+    local name = config.models[key]
+    local ep, ep_name = current_endpoint(key)
+    local model_cfg = config.model_config and config.model_config[key]
+    local is_pair = endpoint.is_pair_endpoint(ep, ep_name, model_cfg)
+    local mid = current_model_id(key)
+    local tag = ep_name or (is_pair and "pair" or "local")
+    local inv_info = is_pair and find_inventory_entry(pair_inventories[ep_name], mid) or nil
+    if inv_info and inv_info.status then
+      tag = tag .. " | " .. inv_info.status
+    elseif is_pair and pair_inventories[ep_name] then
+      tag = tag .. " | missing"
+    end
+    if is_pair and type(mid) == "string" then
+      seen_pair_ids[ep_name .. "\0" .. mid:lower()] = true
+    end
+
+    local marker = (state.current_model_key == key) and "* " or ""
+    local label = string.format("%s%s [%s]: %s", marker, key, tag, name)
+    table.insert(choices, label)
+    choice_map[label] = {
+      kind = "configured",
+      key = key,
+      ep_name = ep_name,
+      is_pair = is_pair,
+      model_id = mid,
+      display = name,
+      meta = inv_info and inv_info.item or nil,
+      load_state = inv_info and inv_info.status or (is_pair and "available" or nil),
+    }
+  end
+
+  -- Append any live PAIR cluster models not already configured in config.models
+  local inv_names = {}
+  for ep_name in pairs(pair_inventories) do
+    table.insert(inv_names, ep_name)
+  end
+  table.sort(inv_names)
+  for _, ep_name in ipairs(inv_names) do
+    local inv = pair_inventories[ep_name]
+    local items = {}
+    for _, item in ipairs(inv.items) do
+      if type(item) == "table" and type(item.id) == "string" and item.id ~= "" then
+        table.insert(items, item)
+      end
+    end
+    table.sort(items, function(a, b) return a.id < b.id end)
+    for _, item in ipairs(items) do
+      local matched = endpoint.match_config_key(config, item.id, ep_name)
+      if not matched and not seen_pair_ids[ep_name .. "\0" .. item.id:lower()] then
+        local info = find_inventory_entry(inv, item.id)
+        local status_str = (info and info.status) or "available"
+        local marker = (state.current_model_key == item.id and state.current_endpoint_name == ep_name) and "* " or ""
+        local label = string.format("%s%s [%s | dynamic | %s]", marker, item.id, ep_name, status_str)
+        table.insert(choices, label)
+        choice_map[label] = {
+          kind = "dynamic",
+          key = item.id,
+          ep_name = ep_name,
+          is_pair = true,
+          model_id = item.id,
+          display = item.id,
+          meta = item,
+          load_state = status_str,
+        }
+      end
+    end
+  end
+
+  local stop_label = "Stop local server (free VRAM)"
+  table.insert(choices, stop_label)
+  choice_map[stop_label] = { kind = "stop_local" }
 
   vim.ui.select(choices, {
     prompt = "Select model (current: " .. tostring(config.default_model) .. "):",
   }, function(choice)
     if not choice then return end
 
-    local key = choice:match("^([%w_]+):")
-    if key and config.models[key] then
-      local old_model = config.default_model
-      config.default_model = config.models[key]
-      state.current_model_key = key
+    local entry = choice_map[choice]
+    if not entry then
+      vim.notify("custom_ai.nvim: Invalid selection", vim.log.levels.WARN)
+      return
+    end
 
-      log_info("custom_ai.nvim: Switching model... restarting server")
-      start_server(key)
+    if entry.kind == "stop_local" then
+      local prev_ep, prev_ep_name = current_endpoint()
+      local prev_cfg = state.current_model_key and config.model_config and config.model_config[state.current_model_key]
+      local was_local = not endpoint.is_pair_endpoint(prev_ep, prev_ep_name, prev_cfg)
+      kill_server()
+      if was_local then
+        state.detected_model = nil
+        state.detected_model_id = nil
+        state.detected_model_meta = nil
+        state.detected_load_state = nil
+        state.detected_vision = false
+        config.default_model = "no model running"
+      end
+      log_info("custom_ai.nvim: Local server stopped")
+      if state.buf and vim.api.nvim_buf_is_valid(state.buf) then
+        M.write_to_buf(state.buf, state.win, {
+          "\n======================",
+          "=== Local Server Stopped ===",
+          "======================",
+        })
+      end
+      return
+    end
 
-      log_info("custom_ai.nvim: Model switched to: " .. config.default_model)
+    local old_model = config.default_model
+    local prev_ep, prev_ep_name = current_endpoint()
+    local prev_cfg = state.current_model_key and config.model_config and config.model_config[state.current_model_key]
+    local was_local = state.detected_model ~= nil and not endpoint.is_pair_endpoint(prev_ep, prev_ep_name, prev_cfg)
+
+    if entry.kind == "dynamic" then
+      state.dynamic_models[entry.model_id] = {
+        id = entry.model_id,
+        endpoint_name = entry.ep_name,
+        meta = entry.meta,
+      }
+    end
+
+    state.current_model_key = entry.key
+    state.current_model_id = entry.model_id
+    state.current_endpoint_name = entry.ep_name
+    state.detected_model = entry.key
+    state.detected_model_id = entry.model_id
+    state.detected_model_meta = entry.meta
+    state.detected_load_state = entry.load_state or (entry.is_pair and "available" or "loading")
+    config.default_model = entry.display
+
+    if entry.is_pair then
+      if was_local then
+        kill_server()
+      end
+      start_server(entry.key) -- logs PAIR usage and skips local startup script
+
+      log_info("custom_ai.nvim: Model switched to PAIR: " .. config.default_model .. " (" .. tostring(entry.model_id) .. ")")
+
+      if state.buf and vim.api.nvim_buf_is_valid(state.buf) then
+        M.write_to_buf(state.buf, state.win, {
+          "\n======================",
+          "=== Model Changed (PAIR) ===",
+          "Old: " .. tostring(old_model),
+          "New: " .. tostring(config.default_model),
+          "Model ID: " .. tostring(entry.model_id),
+          "Server: " .. api_url(entry.key),
+          "======================",
+        })
+      end
+
+      -- Synchronously apply known metadata/config vision state so UI updates immediately
+      local model_cfg = config.model_config and config.model_config[entry.key]
+      local immediate_vision = endpoint.extract_vision_from_meta(entry.meta)
+      if immediate_vision == nil and model_cfg and type(model_cfg.vision) == "boolean" then
+        immediate_vision = model_cfg.vision
+      end
+      if immediate_vision ~= nil then
+        state.detected_vision = immediate_vision
+        if state.buf and vim.api.nvim_buf_is_valid(state.buf) and state.win and vim.api.nvim_win_is_valid(state.win) then
+          setup_keymaps(state.buf, state.win, state.messages, state.detected_vision)
+        end
+      end
+
+      -- Asynchronously verify availability and metadata against PAIR /v1/models
+      local verify_url = models_url(entry.key)
+      local expected_key = entry.key
+      local expected_id = entry.model_id
+      vim.system({ "curl", "-s", "-m", "2", verify_url }, { text = true }, function(result)
+        vim.schedule(function()
+          if state.current_model_key ~= expected_key then
+            return
+          end
+
+          local found_item = entry.meta
+          if result.code == 0 and result.stdout and result.stdout ~= "" then
+            local ok, data = pcall(vim.json.decode, result.stdout)
+            if ok and type(data) == "table" and type(data.data) == "table" then
+              local matched_item = nil
+              for _, item in ipairs(data.data) do
+                if type(item) == "table" and endpoint.models_equal(item.id, expected_id) then
+                  matched_item = item
+                  break
+                end
+              end
+              if matched_item then
+                found_item = matched_item
+                state.detected_model_meta = matched_item
+                state.detected_load_state = (type(matched_item.status) == "table" and matched_item.status.value) or "available"
+              else
+                vim.notify(
+                  "custom_ai.nvim: Model '" .. tostring(expected_id) .. "' not listed on PAIR endpoint " .. verify_url,
+                  vim.log.levels.WARN
+                )
+              end
+            end
+          else
+            log_info("custom_ai.nvim: PAIR verification skipped (endpoint unreachable): " .. verify_url)
+          end
+
+          update_chat_vision_and_keymaps(expected_id, found_item)
+        end)
+      end)
+    else
+      log_info("custom_ai.nvim: Switching model... restarting local server")
+      start_server(entry.key)
+
+      log_info("custom_ai.nvim: Model switched to: " .. tostring(config.default_model))
 
       if state.buf and vim.api.nvim_buf_is_valid(state.buf) then
         M.write_to_buf(state.buf, state.win, {
           "\n======================",
           "=== Model Changed ===",
-          "Old: " .. old_model,
-          "New: " .. config.default_model,
+          "Old: " .. tostring(old_model),
+          "New: " .. tostring(config.default_model),
           "Server restarting...",
           "======================",
         })
       end
 
-      -- Re-detect vision capability once the new server is up
+      local expected_key = entry.key
+      -- Re-detect vision capability once the new local server is up
       -- Wait longer for server to fully start (llama.cpp can take 8-10s for large models)
       vim.defer_fn(function()
+        if state.current_model_key ~= expected_key then return end
         log_info("custom_ai.nvim: Checking server status...")
-        local fresh_key, fresh_name, fresh_model_id = detect_running_model()
+        local fresh_key, fresh_name, fresh_model_id, _, _, fresh_item = detect_running_model()
         if fresh_key then
           state.detected_model = fresh_key
           log_info("custom_ai.nvim: Detected: " .. fresh_name)
+          update_chat_vision_and_keymaps(fresh_model_id, fresh_item)
         else
           log_info("custom_ai.nvim: Server not ready, retrying in 5s...")
           vim.defer_fn(function()
-            local retry_key, retry_name, retry_model_id = detect_running_model()
+            if state.current_model_key ~= expected_key then return end
+            local retry_key, retry_name, retry_model_id, _, _, retry_item = detect_running_model()
             if retry_key then
               state.detected_model = retry_key
               log_info("custom_ai.nvim: Retry detected: " .. retry_name)
-              fresh_model_id = retry_model_id
             else
               log_info("custom_ai.nvim: Server still not responding")
-              fresh_model_id = nil
+              retry_model_id = nil
+              retry_item = nil
             end
-            detect_vision_capability(fresh_model_id, function(has_vision)
-              state.detected_vision = has_vision
-              log_info("custom_ai.nvim: Vision: " .. (has_vision and "enabled" or "disabled"))
-              if state.buf and vim.api.nvim_buf_is_valid(state.buf) then
-                M.write_to_buf(state.buf, state.win, {"Vision: " .. (has_vision and "enabled" or "disabled")})
-              end
-              if state.buf and vim.api.nvim_buf_is_valid(state.buf) and state.win and vim.api.nvim_win_is_valid(state.win) then
-                setup_keymaps(state.buf, state.win, state.messages, state.detected_vision)
-              end
-            end)
+            update_chat_vision_and_keymaps(retry_model_id, retry_item)
           end, 5000)
-          return
         end
-        detect_vision_capability(fresh_model_id, function(has_vision)
-          state.detected_vision = has_vision
-          log_info("custom_ai.nvim: Vision: " .. (has_vision and "enabled" or "disabled"))
-          if state.buf and vim.api.nvim_buf_is_valid(state.buf) then
-            M.write_to_buf(state.buf, state.win, {"Vision: " .. (has_vision and "enabled" or "disabled")})
-          end
-          if state.buf and vim.api.nvim_buf_is_valid(state.buf) and state.win and vim.api.nvim_win_is_valid(state.win) then
-            setup_keymaps(state.buf, state.win, state.messages, state.detected_vision)
-          end
-        end)
       end, 8000)
-    else
-      vim.notify("custom_ai.nvim: Invalid selection", vim.log.levels.WARN)
     end
   end)
 end
 
 function M.show_scripts()
   local lines = { "=== Startup Scripts (run in terminal first) ===" }
-  for key, script in pairs(config.scripts) do
+  for key, script in pairs(config.scripts or {}) do
     table.insert(lines, key .. ": " .. script)
   end
   table.insert(lines, "")
-  table.insert(lines, "Run ONE before using AI:")
-  if config.scripts.allrounder then
+  table.insert(lines, "Run ONE before using local AI (PAIR models load on demand):")
+  if config.scripts and config.scripts.allrounder then
     table.insert(lines, "  cd ~ && " .. config.scripts.allrounder)
   end
   log_info(table.concat(lines, "\n"))
 end
 
--- Send a request to llama.cpp with full conversation history (non-blocking async, queued)
+local function write_request_temp_file(model_id, messages, temperature, max_tokens, top_p)
+  local json = vim.json.encode({
+    model = model_id,
+    messages = messages,
+    stream = false,
+    temperature = temperature,
+    max_tokens = max_tokens,
+    top_p = top_p,
+  })
+  local tmp_file = vim.fn.tempname() .. "_ai_payload.json"
+  local f = io.open(tmp_file, "w")
+  if not f then
+    return nil
+  end
+  f:write(json)
+  f:close()
+  return tmp_file
+end
+
+local function dispatch_next_queued()
+  if #state.queue == 0 then return end
+  local next_item = table.remove(state.queue, 1)
+  local next_key = next_item.model_key or state.current_model_key
+  local next_model_id = current_model_id(next_key)
+  local next_cfg = (next_key and config.model_config and config.model_config[next_key]) or {}
+  local temperature = next_cfg.temperature or config.temperature
+  local max_tokens = next_cfg.max_tokens or config.max_tokens
+  local top_p = next_cfg.top_p or config.top_p
+
+  local next_tmp = write_request_temp_file(next_model_id, next_item.conversation_history, temperature, max_tokens, top_p)
+  if next_tmp then
+    next_item.model_key = next_key
+    next_item.tmp_file = next_tmp
+    M._send_with_file(next_item, next_tmp)
+  else
+    vim.notify("custom_ai.nvim: Cannot write temp file for queued AI request", vim.log.levels.ERROR)
+  end
+end
+
+-- Send a request to llama.cpp / PAIR with full conversation history (non-blocking async, queued)
 -- prompt can be a string (text only) or a table of content parts (for vision: text + image_url)
 function M.send_prompt(prompt, callback, conversation_history)
   log_info("custom_ai.nvim: AI thinking...")
@@ -712,46 +1144,37 @@ function M.send_prompt(prompt, callback, conversation_history)
 
   table.insert(history, { role = "user", content = user_content })
 
-  local model_cfg = config.model_config and config.model_config[state.current_model_key] or {}
-  local temperature = model_cfg.temperature or config.temperature
-  local max_tokens = model_cfg.max_tokens or config.max_tokens
-  local top_p = model_cfg.top_p or config.top_p
-
-  local json = vim.json.encode({
-    model = config.default_model,
-    messages = history,
-    stream = false,
-    temperature = temperature,
-    max_tokens = max_tokens,
-    top_p = top_p,
-  })
-
-  -- Write JSON to a temp file to avoid E2BIG: argument list too long
-  -- (base64-encoded images can make the payload very large)
-  local tmp_file = vim.fn.tempname() .. "_ai_payload.json"
-  local f = io.open(tmp_file, "w")
-  if f then
-    f:write(json)
-    f:close()
-  else
-    vim.notify("custom_ai.nvim: Cannot write temp file for AI request", vim.log.levels.ERROR)
-    return
-  end
+  local model_key = state.current_model_key
+  local model_id = current_model_id(model_key)
+  local target_url = api_url(model_key)
 
   if state.sending then
     table.insert(state.queue, {
       prompt = prompt,
       callback = callback,
       conversation_history = history,
-      tmp_file = tmp_file,
+      model_key = model_key,
     })
+    return
+  end
+
+  local model_cfg = (model_key and config.model_config and config.model_config[model_key]) or {}
+  local temperature = model_cfg.temperature or config.temperature
+  local max_tokens = model_cfg.max_tokens or config.max_tokens
+  local top_p = model_cfg.top_p or config.top_p
+
+  -- Write JSON to a temp file to avoid E2BIG: argument list too long
+  -- (base64-encoded images can make the payload very large)
+  local tmp_file = write_request_temp_file(model_id, history, temperature, max_tokens, top_p)
+  if not tmp_file then
+    vim.notify("custom_ai.nvim: Cannot write temp file for AI request", vim.log.levels.ERROR)
     return
   end
 
   state.sending = true
 
   vim.system(
-    { "curl", "-s", "-X", "POST", api_url(), "-H", "Content-Type: application/json", "-d", "@" .. tmp_file },
+    { "curl", "-s", "-X", "POST", target_url, "-H", "Content-Type: application/json", "-d", "@" .. tmp_file },
     { text = true },
     function(result)
       vim.schedule(function()
@@ -762,7 +1185,7 @@ function M.send_prompt(prompt, callback, conversation_history)
         if result.code ~= 0 then
           vim.notify("custom_ai.nvim: AI request failed (curl error): " .. (result.stderr or "unknown"), vim.log.levels.ERROR)
         elseif result.stdout == "" or result.stdout:match("^%s*$") then
-          vim.notify("custom_ai.nvim: AI request failed: empty response from server. Is llama.cpp running on port " .. config.server.port .. "?", vim.log.levels.ERROR)
+          vim.notify("custom_ai.nvim: AI request failed: empty response from server. Is the AI server running at " .. target_url .. "?", vim.log.levels.ERROR)
         else
           local ok, data = pcall(vim.json.decode, result.stdout)
           if not ok then
@@ -780,27 +1203,7 @@ function M.send_prompt(prompt, callback, conversation_history)
           end
         end
 
-        if #state.queue > 0 then
-          local next = table.remove(state.queue, 1)
-          local next_json = vim.json.encode({
-            model = config.default_model,
-            messages = next.conversation_history,
-            stream = false,
-            temperature = temperature,
-            max_tokens = max_tokens,
-            top_p = top_p,
-          })
-          local next_tmp = vim.fn.tempname() .. "_ai_payload.json"
-          local nf = io.open(next_tmp, "w")
-          if nf then
-            nf:write(next_json)
-            nf:close()
-            next.tmp_file = next_tmp
-            M._send_with_file(next, next_tmp)
-          else
-            vim.notify("custom_ai.nvim: Cannot write temp file for queued AI request", vim.log.levels.ERROR)
-          end
-        end
+        dispatch_next_queued()
       end)
     end
   )
@@ -808,13 +1211,11 @@ end
 
 function M._send_with_file(queue_item, tmp_file)
   state.sending = true
-  local model_cfg = config.model_config and config.model_config[state.current_model_key] or {}
-  local temperature = model_cfg.temperature or config.temperature
-  local max_tokens = model_cfg.max_tokens or config.max_tokens
-  local top_p = model_cfg.top_p or config.top_p
+  local model_key = queue_item.model_key or state.current_model_key
+  local target_url = api_url(model_key)
 
   vim.system(
-    { "curl", "-s", "-X", "POST", api_url(), "-H", "Content-Type: application/json", "-d", "@" .. tmp_file },
+    { "curl", "-s", "-X", "POST", target_url, "-H", "Content-Type: application/json", "-d", "@" .. tmp_file },
     { text = true },
     function(result)
       vim.schedule(function()
@@ -825,7 +1226,7 @@ function M._send_with_file(queue_item, tmp_file)
         if result.code ~= 0 then
           vim.notify("custom_ai.nvim: AI request failed (curl error): " .. (result.stderr or "unknown"), vim.log.levels.ERROR)
         elseif result.stdout == "" or result.stdout:match("^%s*$") then
-          vim.notify("custom_ai.nvim: AI request failed: empty response from server.", vim.log.levels.ERROR)
+          vim.notify("custom_ai.nvim: AI request failed: empty response from server (" .. target_url .. ").", vim.log.levels.ERROR)
         else
           local ok, data = pcall(vim.json.decode, result.stdout)
           if not ok then
@@ -843,27 +1244,7 @@ function M._send_with_file(queue_item, tmp_file)
           end
         end
 
-        if #state.queue > 0 then
-          local next = table.remove(state.queue, 1)
-          local next_json = vim.json.encode({
-            model = config.default_model,
-            messages = next.conversation_history,
-            stream = false,
-            temperature = temperature,
-            max_tokens = max_tokens,
-            top_p = top_p,
-          })
-          local next_tmp = vim.fn.tempname() .. "_ai_payload.json"
-          local nf = io.open(next_tmp, "w")
-          if nf then
-            nf:write(next_json)
-            nf:close()
-            next.tmp_file = next_tmp
-            M._send_with_file(next, next_tmp)
-          else
-            vim.notify("custom_ai.nvim: Cannot write temp file for queued AI request", vim.log.levels.ERROR)
-          end
-        end
+        dispatch_next_queued()
       end)
     end
   )
@@ -884,7 +1265,11 @@ function M.write_to_buf(buf, win, text_lines)
   if not buf or not vim.api.nvim_buf_is_valid(buf) then return end
 
   local has_win = win and vim.api.nvim_win_is_valid(win)
+  local was_readonly = vim.api.nvim_get_option_value("readonly", { buf = buf })
 
+  if was_readonly then
+    vim.api.nvim_set_option_value("readonly", false, { buf = buf })
+  end
   vim.api.nvim_set_option_value("modifiable", true, { buf = buf })
 
   local all_lines = {}
@@ -903,11 +1288,41 @@ function M.write_to_buf(buf, win, text_lines)
   end
 
   vim.api.nvim_set_option_value("modifiable", false, { buf = buf })
+  if was_readonly then
+    vim.api.nvim_set_option_value("readonly", true, { buf = buf })
+  end
 end
 
 -- ---------------------------------------------------------------------------
 -- Keymaps
 -- ---------------------------------------------------------------------------
+
+local function chat_header_lines(km, detected_vision, include_status)
+  local _, ep_name = current_endpoint()
+  local mid = current_model_id()
+  local model_str = tostring(config.default_model)
+  if mid and mid ~= "" and mid ~= config.default_model then
+    model_str = model_str .. " [" .. mid .. "]"
+  end
+  if include_status and state.detected_model then
+    local st_label = state.detected_load_state or "detected"
+    model_str = model_str .. " (" .. st_label .. ")"
+  end
+  local header_label = ep_name and ("=== AI Chat (" .. ep_name .. ") ===") or "=== AI Chat (llama.cpp) ==="
+  return {
+    header_label,
+    "Server: " .. api_url(),
+    "Model: " .. model_str,
+    "Vision: " .. (detected_vision and "enabled" or "disabled"),
+    "Press '" .. km.send_msg .. "' to send a message",
+    "Press '" .. (km.vision_msg or "<leader>av") .. "' to send a message + image (vision)",
+    "Press '" .. km.edit_code .. "' to edit code in place",
+    "Press '" .. km.ask_file .. "' to ask about this file",
+    "Press '" .. km.new_chat .. "' to start a NEW chat",
+    "Press '" .. km.toggle_chat .. "' to toggle hide/show",
+    "",
+  }
+end
 
 setup_keymaps = function(buf, win, messages, detected_vision)
   local km = config.keymaps
@@ -998,19 +1413,7 @@ setup_keymaps = function(buf, win, messages, detected_vision)
       local new_buf = vim.api.nvim_create_buf(false, true)
       vim.api.nvim_buf_set_name(new_buf, "AI Chat")
       local detected_vision = state.detected_vision
-      vim.api.nvim_buf_set_lines(new_buf, 0, -1, false, {
-        "=== AI Chat (llama.cpp) ===",
-        "Server: " .. api_url(),
-        "Model: " .. tostring(config.default_model),
-        "Vision: " .. (detected_vision and "enabled" or "disabled"),
-        "Press '" .. km.send_msg .. "' to send a message",
-        "Press '<leader>av' to send a message + image (vision)",
-        "Press '" .. km.edit_code .. "' to edit code in place",
-        "Press '" .. km.ask_file .. "' to ask about this file",
-        "Press '" .. km.new_chat .. "' to start a NEW chat",
-        "Press '" .. km.toggle_chat .. "' to toggle hide/show",
-        "",
-      })
+      vim.api.nvim_buf_set_lines(new_buf, 0, -1, false, chat_header_lines(km, detected_vision, true))
 
       local new_win = vim.api.nvim_open_win(new_buf, true, {
         relative = "editor",
@@ -1080,19 +1483,7 @@ function M.new_chat()
   local new_buf = vim.api.nvim_create_buf(false, true)
   vim.api.nvim_buf_set_name(new_buf, "AI Chat")
   local detected_vision = state.detected_vision
-  vim.api.nvim_buf_set_lines(new_buf, 0, -1, false, {
-    "=== AI Chat (llama.cpp) ===",
-    "Server: " .. api_url(),
-    "Model: " .. tostring(config.default_model),
-    "Vision: " .. (detected_vision and "enabled" or "disabled"),
-    "Press '" .. config.keymaps.send_msg .. "' to send a message",
-    "Press '<leader>av' to send a message + image (vision)",
-    "Press '" .. config.keymaps.edit_code .. "' to edit code in place",
-    "Press '" .. config.keymaps.ask_file .. "' to ask about this file",
-    "Press '" .. config.keymaps.new_chat .. "' to start a NEW chat",
-    "Press '" .. config.keymaps.toggle_chat .. "' to toggle hide/show",
-    "",
-  })
+  vim.api.nvim_buf_set_lines(new_buf, 0, -1, false, chat_header_lines(config.keymaps, detected_vision, true))
 
   local new_win = vim.api.nvim_open_win(new_buf, true, {
     relative = "editor",
@@ -1118,13 +1509,13 @@ function M.chat()
   M.refresh_model()
 
   -- Re-detect vision capability for the current model (SF-2a)
-  detect_vision_capability(state.detected_model, function(has_vision)
+  detect_vision_capability(current_model_id(), function(has_vision)
     state.detected_vision = has_vision
     -- Rebind keymaps for open chat window with updated vision state
     if state.buf and vim.api.nvim_buf_is_valid(state.buf) and state.win and vim.api.nvim_win_is_valid(state.win) then
       setup_keymaps(state.buf, state.win, state.messages, has_vision)
     end
-  end)
+  end, state.detected_model_meta)
 
   if state.win and vim.api.nvim_win_is_valid(state.win) then
     if vim.api.nvim_get_current_win() == state.win then
@@ -1154,19 +1545,7 @@ function M.chat()
   local buf = vim.api.nvim_create_buf(false, true)
   vim.api.nvim_buf_set_name(buf, "AI Chat")
   local detected_vision = state.detected_vision
-  vim.api.nvim_buf_set_lines(buf, 0, -1, false, {
-    "=== AI Chat (llama.cpp) ===",
-    "Server: " .. api_url(),
-    "Model: " .. tostring(config.default_model) .. (state.detected_model and " (detected)" or ""),
-    "Vision: " .. (detected_vision and "enabled" or "disabled"),
-    "Press '" .. config.keymaps.send_msg .. "' to send a message",
-    "Press '<leader>av' to send a message + image (vision)",
-    "Press '" .. config.keymaps.edit_code .. "' to edit code in place",
-    "Press '" .. config.keymaps.ask_file .. "' to ask about this file",
-    "Press '" .. config.keymaps.new_chat .. "' to start a NEW chat",
-    "Press '" .. config.keymaps.toggle_chat .. "' to toggle hide/show",
-    "",
-  })
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, chat_header_lines(config.keymaps, detected_vision, true))
 
   local win = vim.api.nvim_open_win(buf, true, {
     relative = "editor",
