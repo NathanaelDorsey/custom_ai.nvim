@@ -210,18 +210,6 @@ end
 M.current_endpoint = current_endpoint
 M.current_model_id = current_model_id
 
--- Get server host from active endpoint or config.server
-local function server_host(model_key)
-  local ep = current_endpoint(model_key)
-  return (ep and ep.host) or (config.server and config.server.host) or "127.0.0.1"
-end
-
--- Get server port from active endpoint or config.server
-local function server_port(model_key)
-  local ep = current_endpoint(model_key)
-  return (ep and ep.port) or (config.server and config.server.port) or 9931
-end
-
 -- Get container name from config (nil/false = run on host)
 local function server_container()
   return config.server and config.server.container
@@ -545,7 +533,7 @@ local function start_server(model_key)
   log_info("custom_ai.nvim: Starting server: " .. script)
 
   -- Run script (user's script handles container vs host)
-  local _job_id = vim.fn.jobstart({ "bash", "-c", "cd ~ && " .. script }, {
+  vim.fn.jobstart({ "bash", "-c", "cd ~ && " .. script }, {
     on_stdout = function(_, data)
       if data then
         for _, line in ipairs(data) do
@@ -984,6 +972,8 @@ end
 -- Query PAIR endpoints briefly to annotate status and discover unconfigured cluster models
 local function fetch_pair_inventories()
   local inventories = {}
+
+  -- Fetch from PAIR endpoints
   for _, ep_entry in ipairs(endpoint.all_endpoints(config, state)) do
     if endpoint.is_pair_endpoint(ep_entry.ep, ep_entry.name) then
       local url = endpoint.models_url(ep_entry.ep, config.server)
@@ -1013,6 +1003,60 @@ local function fetch_pair_inventories()
       end
     end
   end
+
+  -- Poll nvpair for loaded models on remote node (if enabled)
+  if config.server.nvpair_enabled then
+    local node = config.server.nvpair_remote_node or "NatesPC"
+    local engine = config.server.nvpair_remote_engine or "llamacpp"
+    local broker_path = vim.fn.expand(nvpair_broker_path())
+    local cluster_dir = vim.fn.expand(nvpair_cluster_dir())
+
+    local job_id = vim.fn.jobstart({ broker_path, "--cluster-dir", cluster_dir }, {
+      stdin = "pipe",
+      stdout = "pipe",
+      stderr = "null",
+      cwd = vim.fn.fnamemodify(broker_path, ":h"),
+      on_stdout = function(_, data)
+        if not data then return end
+        for _, line in ipairs(data) do
+          if line and line ~= "" then
+            local ok, resp = pcall(vim.json.decode, line)
+            if ok and resp and resp.id and resp.result then
+              -- Store nvpair loaded models in a special inventory entry
+              if resp.result and resp.result.models then
+                local nvpair_inv = {
+                  items = resp.result.models,
+                  by_id = {},
+                }
+                for _, model in ipairs(resp.result.models) do
+                  if type(model) == "table" and type(model.id) == "string" and model.id ~= "" then
+                    nvpair_inv.by_id[model.id] = { item = model, status = model.status or "loaded" }
+                  end
+                end
+                inventories["nvpair:" .. node] = nvpair_inv
+              end
+            end
+          end
+        end
+      end,
+      on_stderr = function() end,
+    })
+
+    if job_id > 0 then
+      -- Send nvpair RPC request synchronously (with short timeout)
+      local req_id = 999
+      local req = { jsonrpc = "2.0", id = req_id, method = "engine:remote-get-loaded", params = { node = node, engine = engine } }
+      vim.fn.chansend(job_id, vim.json.encode(req) .. "\n")
+
+      -- Wait briefly for response (max 2 seconds)
+      vim.wait(2000, function()
+        return vim.fn.jobwait({ job_id }, 0)[1] ~= -1
+      end, 100)
+
+      vim.fn.jobstop(job_id)
+    end
+  end
+
   return inventories
 end
 
@@ -1138,7 +1182,27 @@ function M.switch_model()
       local prev_ep, prev_ep_name = current_endpoint()
       local prev_cfg = state.current_model_key and config.model_config and config.model_config[state.current_model_key]
       local was_local = not endpoint.is_pair_endpoint(prev_ep, prev_ep_name, prev_cfg)
+      
+      -- If currently using an nvpair/PAIR model, also unload it from the remote node
+      local is_pair_current = endpoint.is_pair_endpoint(prev_ep, prev_ep_name, prev_cfg)
+      local current_model_id = state.current_model_id
+      
       kill_server()
+      
+      -- If we were using a PAIR/nvpair model, also eject it from the remote node to free VRAM
+      if is_pair_current and current_model_id and config.server.nvpair_enabled then
+        local node = config.server.nvpair_remote_node or "NatesPC"
+        local engine = config.server.nvpair_remote_engine or "llamacpp"
+        vim.notify("custom_ai.nvim: Unloading " .. current_model_id .. " from " .. node .. "...", vim.log.levels.INFO)
+        nvpair_eject_model_remote(node, engine, current_model_id, function(success)
+          if success then
+            vim.notify("custom_ai.nvim: Model unloaded from " .. node, vim.log.levels.INFO)
+          else
+            vim.notify("custom_ai.nvim: Failed to unload model from " .. node, vim.log.levels.WARN)
+          end
+        end)
+      end
+      
       if was_local then
         state.detected_model = nil
         state.detected_model_id = nil
@@ -1152,6 +1216,7 @@ function M.switch_model()
         M.write_to_buf(state.buf, state.win, {
           "\n======================",
           "=== Local Server Stopped ===",
+          is_pair_current and ("Unloaded PAIR model: " .. (current_model_id or "unknown")) or "Local server stopped",
           "======================",
         })
       end
