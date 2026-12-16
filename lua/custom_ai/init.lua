@@ -28,6 +28,7 @@ local M = {}
 
 local config_loader = require("custom_ai.config")
 local endpoint = require("custom_ai.endpoint")
+local remote = require("custom_ai.remote")
 
 -- ---------------------------------------------------------------------------
 -- Module state
@@ -135,6 +136,47 @@ function M.setup(opts)
   vim.api.nvim_create_user_command("AIPairLoad", M.nvpair_load_model_remote, { desc = "Load model on remote nvpair node" })
   vim.api.nvim_create_user_command("AIPairEject", M.nvpair_eject_model_remote, { desc = "Eject model from remote nvpair node" })
   vim.api.nvim_create_user_command("AIPairCheck", M.nvpair_check_remote_engines, { desc = "Check remote engines on nvpair node" })
+
+  -- Initialize remote model module (user-provided scripts, multi-endpoint)
+  remote.setup(opts)
+
+  -- Remote model management commands
+  vim.api.nvim_create_user_command("AIRemoteStatus", function()
+    remote.get_all_status()
+  end, { desc = "Show remote model status across all endpoints" })
+  vim.api.nvim_create_user_command("AIRemoteList", function()
+    local remote_cfg = require("custom_ai.config.remote").get_defaults()
+    local scripts = remote_cfg.scripts or {}
+    local lines = {}
+    for k, v in pairs(scripts) do
+      table.insert(lines, string.format("  %s [%s:%s]", k, v.endpoint or "local", v.port or "?"))
+    end
+    if #lines == 0 then
+      table.insert(lines, "  (no remote scripts configured)")
+    end
+    vim.notify(table.concat(lines, "\n"), vim.log.levels.INFO, { title = "Remote Scripts" })
+  end, { desc = "List available remote model scripts" })
+  vim.api.nvim_create_user_command("AIRemoteLoad", function(opts_cmd)
+    local target = opts_cmd.fargs[1]
+    local model = opts_cmd.fargs[2]
+    if not target or not model then
+      vim.notify("Usage: AIRemoteLoad <endpoint> <model>", vim.log.levels.ERROR)
+      return
+    end
+    require("custom_ai.remote").launch_model(model)
+  end, { nargs = "+", desc = "Load model on endpoint (frees current): AIRemoteLoad <endpoint> <model>" })
+  vim.api.nvim_create_user_command("AIRemoteEject", function(opts_cmd)
+    local target = opts_cmd.fargs[1] or "local"
+    remote.eject_all(target)
+  end, { nargs = "?", desc = "Eject/free all models on endpoint: AIRemoteEject [endpoint]" })
+  vim.api.nvim_create_user_command("AIRemoteEjectAll", function(opts_cmd)
+    local target = opts_cmd.fargs[1]
+    if not target then
+      vim.notify("Usage: AIRemoteEjectAll <endpoint>", vim.log.levels.ERROR)
+      return
+    end
+    require("custom_ai.remote").eject_all(target)
+  end, { nargs = 1, desc = "Eject all models on endpoint: AIRemoteEjectAll <endpoint>" })
 end
 
 -- Set up keymaps that work from any buffer (model mgmt, file ops, tests)
@@ -946,6 +988,57 @@ function M.refresh_model()
   return config.default_model
 end
 
+-- Remote model management public API
+function M.remote_status()
+  return remote.get_all_status()
+end
+
+function M.remote_list_scripts()
+  local remote_cfg = require("custom_ai.config.remote").get_defaults()
+  local scripts = remote_cfg.scripts or {}
+  local result = {}
+  for k, v in pairs(scripts) do
+    table.insert(result, { key = k, endpoint = v.endpoint, port = v.port, gpu_layers = v.gpu_layers })
+  end
+  return result
+end
+
+function M.remote_load_model(model)
+  return remote.launch_model(model)
+end
+
+function M.remote_eject_model(target)
+  return remote.eject_model(target)
+end
+
+function M.remote_eject_all(target)
+  return remote.eject_all(target)
+end
+
+function M.remote_get_status(model_key)
+  return remote.get_model_status(model_key)
+end
+
+function M.remote_get_all_status()
+  return remote.get_all_status()
+end
+
+function M.remote_has_vision(model_key)
+  return remote.has_vision(model_key)
+end
+
+function M.remote_has_reasoning(model_key)
+  return remote.has_reasoning(model_key)
+end
+
+function M.remote_get_stream_url(model_key)
+  return remote.get_stream_url(model_key)
+end
+
+function M.remote_is_loaded(model_key)
+  return remote.is_loaded(model_key)
+end
+
 -- Force re-detection of running server (useful if auto-detection missed it)
 function M.force_detect()
   log_info("custom_ai.nvim: Force-detecting server...")
@@ -1060,6 +1153,44 @@ local function fetch_pair_inventories()
   return inventories
 end
 
+-- Fetch model inventories from remote endpoints (Windows, GPU boxes, etc.)
+local function fetch_remote_inventories()
+  local inventories = {}
+
+  for _, ep_entry in ipairs(endpoint.all_endpoints(config, state)) do
+    -- Skip local and PAIR endpoints (handled separately)
+    if ep_entry.name ~= "local" and not endpoint.is_pair_endpoint(ep_entry.ep, ep_entry.name) then
+      local url = endpoint.models_url(ep_entry.ep, config.server)
+      local res = vim.system({ "curl", "-s", "-m", "3", url }, { text = true }):wait()
+      if res.code == 0 and res.stdout and res.stdout ~= "" then
+        local ok, data = pcall(vim.json.decode, res.stdout)
+        if ok and type(data) == "table" and type(data.data) == "table" then
+          local loaded_set = nil
+          if ep_entry.ep.type == "ollama" or ep_entry.url:match(":11434$") then
+            loaded_set = fetch_ollama_loaded_set(ep_entry.ep)
+          end
+          local by_id = {}
+          for _, item in ipairs(data.data) do
+            if type(item) == "table" and type(item.id) == "string" and item.id ~= "" then
+              local st_val = type(item.status) == "table" and item.status.value or nil
+              if not st_val and loaded_set then
+                st_val = loaded_set[item.id:lower()] and "loaded" or "unloaded"
+              end
+              by_id[item.id] = { item = item, status = st_val }
+            end
+          end
+          inventories[ep_entry.name] = {
+            items = data.data,
+            by_id = by_id,
+          }
+        end
+      end
+    end
+  end
+
+  return inventories
+end
+
 local function find_inventory_entry(inv, target_id)
   if not inv or not target_id then return nil end
   if inv.by_id[target_id] then
@@ -1075,6 +1206,7 @@ end
 
 function M.switch_model()
   local pair_inventories = fetch_pair_inventories()
+  local remote_inventories = fetch_remote_inventories()
   local choices = {}
   local choice_map = {}
 
@@ -1087,6 +1219,12 @@ function M.switch_model()
     local b_ep, b_ep_name = current_endpoint(b)
     local a_pair = endpoint.is_pair_endpoint(a_ep, a_ep_name, config.model_config and config.model_config[a])
     local b_pair = endpoint.is_pair_endpoint(b_ep, b_ep_name, config.model_config and config.model_config[b])
+    local a_remote = not a_pair and a_ep_name ~= "local"
+    local b_remote = not b_pair and b_ep_name ~= "local"
+    -- Sort: local first, then remote, then PAIR
+    if a_remote ~= b_remote then
+      return b_remote -- remote after local, before pair
+    end
     if a_pair ~= b_pair then
       return not a_pair -- local models first, then PAIR models
     end
@@ -1094,21 +1232,35 @@ function M.switch_model()
   end)
 
   local seen_pair_ids = {}
+  local seen_remote_ids = {}
   for _, key in ipairs(sorted_keys) do
     local name = config.models[key]
     local ep, ep_name = current_endpoint(key)
     local model_cfg = config.model_config and config.model_config[key]
     local is_pair = endpoint.is_pair_endpoint(ep, ep_name, model_cfg)
+    local is_remote = not is_pair and ep_name ~= "local"
     local mid = current_model_id(key)
     local tag = ep_name or (is_pair and "pair" or "local")
-    local inv_info = is_pair and find_inventory_entry(pair_inventories[ep_name], mid) or nil
-    if inv_info and inv_info.status then
-      tag = tag .. " | " .. inv_info.status
-    elseif is_pair and pair_inventories[ep_name] then
-      tag = tag .. " | missing"
-    end
-    if is_pair and type(mid) == "string" then
-      seen_pair_ids[ep_name .. "\0" .. mid:lower()] = true
+    local inv_info = nil
+    if is_pair then
+      inv_info = find_inventory_entry(pair_inventories[ep_name], mid)
+      if inv_info and inv_info.status then
+        tag = tag .. " | " .. inv_info.status
+      elseif is_pair and pair_inventories[ep_name] then
+        tag = tag .. " | missing"
+      end
+      if type(mid) == "string" then
+        seen_pair_ids[ep_name .. "\0" .. mid:lower()] = true
+      end
+    elseif is_remote then
+      -- Remote model (Windows, GPU box, etc.)
+      inv_info = find_inventory_entry(remote_inventories[ep_name], mid)
+      if inv_info and inv_info.status then
+        tag = tag .. " | " .. inv_info.status
+      end
+      if type(mid) == "string" then
+        seen_remote_ids[ep_name .. "\0" .. mid:lower()] = true
+      end
     end
 
     local marker = (state.current_model_key == key) and "* " or ""
@@ -1119,6 +1271,7 @@ function M.switch_model()
       key = key,
       ep_name = ep_name,
       is_pair = is_pair,
+      is_remote = is_remote,
       model_id = mid,
       display = name,
       meta = inv_info and inv_info.item or nil,
@@ -1163,6 +1316,40 @@ function M.switch_model()
     end
   end
 
+  -- Append any live remote cluster models not already configured
+  for ep_name, inv in pairs(remote_inventories) do
+    if ep_name == "local" then goto continue end
+    local items = {}
+    for _, item in ipairs(inv.items) do
+      if type(item) == "table" and type(item.id) == "string" and item.id ~= "" then
+        table.insert(items, item)
+      end
+    end
+    table.sort(items, function(a, b) return a.id < b.id end)
+    for _, item in ipairs(items) do
+      local matched = endpoint.match_config_key(config, item.id, ep_name)
+      if not matched and not seen_remote_ids[ep_name .. "\0" .. item.id:lower()] then
+        local info = find_inventory_entry(inv, item.id)
+        local status_str = (info and info.status) or "available"
+        local marker = (state.current_model_key == item.id and state.current_endpoint_name == ep_name) and "* " or ""
+        local label = string.format("%s%s [%s | dynamic | %s]", marker, item.id, ep_name, status_str)
+        table.insert(choices, label)
+        choice_map[label] = {
+          kind = "dynamic",
+          key = item.id,
+          ep_name = ep_name,
+          is_pair = false,
+          is_remote = true,
+          model_id = item.id,
+          display = item.id,
+          meta = item,
+          load_state = status_str,
+        }
+      end
+    end
+    ::continue::
+  end
+
   local stop_label = "Stop local server (free VRAM)"
   table.insert(choices, stop_label)
   choice_map[stop_label] = { kind = "stop_local" }
@@ -1181,14 +1368,13 @@ function M.switch_model()
     if entry.kind == "stop_local" then
       local prev_ep, prev_ep_name = current_endpoint()
       local prev_cfg = state.current_model_key and config.model_config and config.model_config[state.current_model_key]
-      local was_local = not endpoint.is_pair_endpoint(prev_ep, prev_ep_name, prev_cfg)
-      
-      -- If currently using an nvpair/PAIR model, also unload it from the remote node
       local is_pair_current = endpoint.is_pair_endpoint(prev_ep, prev_ep_name, prev_cfg)
+      local is_remote_current = not is_pair_current and state.current_endpoint_name and state.current_endpoint_name ~= "local"
+      local was_local = not is_pair_current and not is_remote_current
       local current_model_id = state.current_model_id
-      
+
       kill_server()
-      
+
       -- If we were using a PAIR/nvpair model, also eject it from the remote node to free VRAM
       if is_pair_current and current_model_id and config.server.nvpair_enabled then
         local node = config.server.nvpair_remote_node or "NatesPC"
@@ -1202,7 +1388,14 @@ function M.switch_model()
           end
         end)
       end
-      
+
+      -- If we were using a remote model, eject it from the remote node
+      if is_remote_current and current_model_id then
+        local endpoint_name = state.current_endpoint_name
+        vim.notify("custom_ai.nvim: Ejecting model " .. current_model_id .. " on " .. endpoint_name .. "...", vim.log.levels.INFO)
+        remote.eject_model(current_model_id)
+      end
+
       if was_local then
         state.detected_model = nil
         state.detected_model_id = nil
@@ -1216,7 +1409,9 @@ function M.switch_model()
         M.write_to_buf(state.buf, state.win, {
           "\n======================",
           "=== Local Server Stopped ===",
-          is_pair_current and ("Unloaded PAIR model: " .. (current_model_id or "unknown")) or "Local server stopped",
+          is_pair_current and ("Unloaded PAIR model: " .. (current_model_id or "unknown")) or
+            (is_remote_current and ("Unloaded remote model: " .. (current_model_id or "unknown"))) or
+            "Local server stopped",
           "======================",
         })
       end
@@ -1312,6 +1507,99 @@ function M.switch_model()
             end
           else
             log_info("custom_ai.nvim: PAIR verification skipped (endpoint unreachable): " .. verify_url)
+          end
+
+          update_chat_vision_and_keymaps(expected_id, found_item)
+        end)
+      end)
+    elseif entry.is_remote then
+      -- Remote model (Windows, GPU box, etc.)
+      if was_local then
+        kill_server()
+      elseif was_pair then
+        -- Eject PAIR model
+        local current_model_id = state.current_model_id
+        if current_model_id and config.server.nvpair_enabled then
+          local node = config.server.nvpair_remote_node or "NatesPC"
+          local engine = config.server.nvpair_remote_engine or "llamacpp"
+          vim.notify("custom_ai.nvim: Unloading " .. current_model_id .. " from " .. node .. "...", vim.log.levels.INFO)
+          nvpair_eject_model_remote(node, engine, current_model_id, function(success)
+            if success then
+              vim.notify("custom_ai.nvim: Model unloaded from " .. node, vim.log.levels.INFO)
+            else
+              vim.notify("custom_ai.nvim: Failed to unload model from " .. node, vim.log.levels.WARN)
+            end
+          end)
+        end
+      elseif not was_local and state.current_endpoint_name ~= entry.ep_name then
+        -- Switching from one remote endpoint to another
+        remote.eject_model(state.current_model_id)
+      end
+
+      log_info("custom_ai.nvim: Switching to remote model: " .. config.default_model .. " on " .. entry.ep_name)
+      remote.launch_model(entry.key)
+
+      log_info("custom_ai.nvim: Model switched to remote: " .. config.default_model .. " (" .. tostring(entry.model_id) .. ")")
+
+      if state.buf and vim.api.nvim_buf_is_valid(state.buf) then
+        M.write_to_buf(state.buf, state.win, {
+          "\n======================",
+          "=== Model Changed (Remote) ===",
+          "Old: " .. tostring(old_model),
+          "New: " .. tostring(config.default_model),
+          "Model ID: " .. tostring(entry.model_id),
+          "Server: " .. api_url(entry.key),
+          "======================",
+        })
+      end
+
+      -- Synchronously apply known metadata/config vision state so UI updates immediately
+      local model_cfg = config.model_config and config.model_config[entry.key]
+      local immediate_vision = endpoint.extract_vision_from_meta(entry.meta)
+      if immediate_vision == nil and model_cfg and type(model_cfg.vision) == "boolean" then
+        immediate_vision = model_cfg.vision
+      end
+      if immediate_vision ~= nil then
+        state.detected_vision = immediate_vision
+        if state.buf and vim.api.nvim_buf_is_valid(state.buf) and state.win and vim.api.nvim_win_is_valid(state.win) then
+          setup_keymaps(state.buf, state.win, state.messages, state.detected_vision)
+        end
+      end
+
+      -- Asynchronously verify availability and metadata against remote /v1/models
+      local verify_url = models_url(entry.key)
+      local expected_key = entry.key
+      local expected_id = entry.model_id
+      vim.system({ "curl", "-s", "-m", "2", verify_url }, { text = true }, function(result)
+        vim.schedule(function()
+          if state.current_model_key ~= expected_key then
+            return
+          end
+
+          local found_item = entry.meta
+          if result.code == 0 and result.stdout and result.stdout ~= "" then
+            local ok, data = pcall(vim.json.decode, result.stdout)
+            if ok and type(data) == "table" and type(data.data) == "table" then
+              local matched_item = nil
+              for _, item in ipairs(data.data) do
+                if type(item) == "table" and endpoint.models_equal(item.id, expected_id) then
+                  matched_item = item
+                  break
+                end
+              end
+              if matched_item then
+                found_item = matched_item
+                state.detected_model_meta = matched_item
+                state.detected_load_state = (type(matched_item.status) == "table" and matched_item.status.value) or "available"
+              else
+                vim.notify(
+                  "custom_ai.nvim: Model '" .. tostring(expected_id) .. "' not listed on remote endpoint " .. verify_url,
+                  vim.log.levels.WARN
+                )
+              end
+            end
+          else
+            log_info("custom_ai.nvim: Remote verification skipped (endpoint unreachable): " .. verify_url)
           end
 
           update_chat_vision_and_keymaps(expected_id, found_item)
